@@ -20,13 +20,18 @@ function showConnected(email, devices) {
     renderDevices(devices);
 }
 
-function showLogin() {
+function showLogin(lastLogout) {
     connectedView.hidden = true;
     settingsView.hidden = true;
     settingsBtn.hidden = true;
     loginView.hidden = false;
     badge.textContent = 'signed out';
     badge.className = 'badge off';
+    if (lastLogout) {
+        $('login-error').textContent = 'Signed out automatically on ' +
+            new Date(lastLogout.time).toLocaleString() + ' (' + lastLogout.reason + ').';
+        $('login-error').hidden = false;
+    }
 }
 
 function renderDevices(devices) {
@@ -58,6 +63,7 @@ async function refreshDevices() {
     $('device-error').hidden = true;
     const res = await send({ type: 'listDevices' });
     if (res && res.ok) renderDevices(res.devices);
+    else if (res && res.needsLogin) showLogin((await send({ type: 'popup:status' })).lastLogout);
     else {
         $('device-error').textContent = 'Could not load devices: ' + ((res && res.error) || 'unknown');
         $('device-error').hidden = false;
@@ -164,6 +170,6 @@ async function initClipboardObserverSetting() {
         showConnected(status.email, null);
         refreshDevices();
     } else {
-        showLogin();
+        showLogin(status && status.lastLogout);
     }
 })();

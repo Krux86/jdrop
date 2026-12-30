@@ -64,6 +64,8 @@ function makeFakeServer() {
         serverToken: deriveToken(loginSecret, SESSION_TOKEN),
         deviceToken: deriveToken(deviceSecret, SESSION_TOKEN),
         failNextServerCall: false,
+        reconnectFailure: null,
+        spentRegainTokens: [],
     };
     const initialTokens = { serverToken: state.serverToken, deviceToken: state.deviceToken };
 
@@ -94,6 +96,19 @@ function makeFakeServer() {
 
         // --- reconnect (recovery path, works even while the session is invalid) ---
         if (path === '/my/reconnect') {
+            if (state.failReconnectWithNetworkError) {
+                state.failReconnectWithNetworkError = false;
+                throw new TypeError('simulated network failure');
+            }
+            if (state.reconnectFailure) {
+                const { status, body } = state.reconnectFailure;
+                state.reconnectFailure = null;
+                return fail(status, body);
+            }
+            // A second reconnect with the already-spent token is rejected.
+            if (u.searchParams.has('regaintoken') && state.spentRegainTokens.includes(u.searchParams.get('regaintoken'))) {
+                return fail(403, { src: 'MYJD', type: 'TOKEN_INVALID' });
+            }
             assert.equal(signature, hmacHex(state.serverToken, signedQuery), 'reconnect signature mismatch');
             // Parameter names are matched verbatim, so read them the way the
             // real server does: a camelCase `regainToken` simply isn't found.
@@ -109,6 +124,7 @@ function makeFakeServer() {
             state.deviceToken = deriveToken(deviceSecret, newSession);
             state.sessionToken = newSession;
             // Single-use, like the real one: the old regain token is now dead.
+            state.spentRegainTokens.push(state.regainToken);
             state.regainToken = newRegain;
             state.valid = true;
             return ok(resp);
@@ -168,6 +184,10 @@ function makeFakeServer() {
         // One-shot failure for the next server call that gets past the session
         // check - i.e. the retry that follows a successful reconnect.
         failNextServerCall: () => { state.failNextServerCall = true; },
+        // One-shot: the next reconnect attempt never reaches the server at all.
+        failReconnectWithNetworkError: () => { state.failReconnectWithNetworkError = true; },
+        // One-shot: the next reconnect attempt is answered with this HTTP error.
+        failReconnectWith: (status, body) => { state.reconnectFailure = { status, body }; },
     };
 }
 
@@ -285,6 +305,99 @@ test('a rotated regain token is persisted even when the retried call fails', asy
 
     // Proof that it is genuinely usable: a later call succeeds on the new token.
     assert.deepEqual(await api.listDevices(), [DEVICE]);
+});
+
+test('a network failure during reconnect does not force a fresh sign-in', async () => {
+    const server = makeFakeServer();
+    const api = new MyJDApi({ fetchImpl: server.fetchImpl });
+    await api.connect(EMAIL, PASSWORD);
+    const sessionBefore = { ...api.session };
+
+    let refreshed = false;
+    api.onSessionRefreshed = () => { refreshed = true; };
+
+    server.expire(); // listDevices will 403, triggering a reconnect attempt
+    server.failReconnectWithNetworkError(); // ...but the reconnect never reaches the server
+
+    await assert.rejects(() => api.listDevices(), (err) => {
+        // A transient failure, not "please sign in again": the regain token
+        // was never actually rejected, so the caller must not be told to log
+        // in - only that this attempt failed.
+        assert.equal(err.needsLogin, undefined);
+        return true;
+    });
+
+    // The stored session must survive untouched so the next attempt (e.g. the
+    // next poll, once the network is back) can still use the same regain token.
+    assert.deepEqual(api.session, sessionBefore);
+    assert.equal(refreshed, false);
+
+    // And once the network recovers, a later call succeeds normally.
+    assert.deepEqual(await api.listDevices(), [DEVICE]);
+});
+
+test('parallel calls on an expired session share a single reconnect', async () => {
+    const server = makeFakeServer();
+    const api = new MyJDApi({ fetchImpl: server.fetchImpl });
+    await api.connect(EMAIL, PASSWORD);
+    server.expire();
+
+    const [a, b] = await Promise.all([
+        api.listDevices(),
+        api.listDevices(),
+        api.addLinks(DEVICE.id, { links: 'https://example.com/a' }),
+    ]);
+    assert.deepEqual(a, [DEVICE]);
+    assert.deepEqual(b, [DEVICE]);
+    assert.equal(server.calls.filter((c) => c.url.includes('/my/reconnect')).length, 1);
+});
+
+for (const [status, body] of [[429, { type: 'TOO_MANY_REQUESTS' }], [503, {}], [403, '<html>blocked</html>']]) {
+    test(`a reconnect answered with HTTP ${status} ${JSON.stringify(body)} keeps the session`, async () => {
+        const server = makeFakeServer();
+        const api = new MyJDApi({ fetchImpl: server.fetchImpl });
+        await api.connect(EMAIL, PASSWORD);
+        const before = { ...api.session };
+        server.expire();
+        server.failReconnectWith(status, body);
+
+        await assert.rejects(() => api.listDevices(), (err) => err.status === status && !err.needsLogin);
+        assert.deepEqual(api.session, before);
+        assert.deepEqual(await api.listDevices(), [DEVICE]);
+    });
+}
+
+test('a rejected regain token asks for a sign-in and carries the reason', async () => {
+    const server = makeFakeServer();
+    const api = new MyJDApi({ fetchImpl: server.fetchImpl });
+    await api.connect(EMAIL, PASSWORD);
+    server.expire();
+    server.failReconnectWith(403, { src: 'MYJD', type: 'TOKEN_INVALID' });
+
+    await assert.rejects(() => api.listDevices(), (err) => {
+        assert.equal(err.needsLogin, true);
+        assert.equal(err.reason, 'HTTP 403 TOKEN_INVALID');
+        return true;
+    });
+});
+
+test('signing out while a reconnect is running does not bring the session back', async () => {
+    const server = makeFakeServer();
+    let api;
+    const fetchImpl = async (url, init) => {
+        const resp = await server.fetchImpl(url, init);
+        if (url.includes('/my/reconnect')) api.session = null;
+        return resp;
+    };
+    api = new MyJDApi({ fetchImpl });
+    await api.connect(EMAIL, PASSWORD);
+    server.expire();
+
+    let persisted = false;
+    api.onSessionRefreshed = () => { persisted = true; };
+    await assert.rejects(() => api.listDevices());
+    assert.equal(api.session, null);
+    assert.equal(persisted, false);
 });
 
 test('reconnect fails cleanly when the session lacks a regain token', async () => {

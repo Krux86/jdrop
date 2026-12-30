@@ -9,6 +9,7 @@ import { MyJDApi } from './lib/api.js';
 import { cnlToAddLinksQuery, hasForwardablePayload } from './lib/cnl.js';
 import {
     loadSession, saveSession, clearSession,
+    loadLastLogout, saveLastLogout, clearLastLogout,
     loadSettings, saveSettings, DEFAULT_SETTINGS,
     loadQueue, saveQueue,
     loadSeenCaptchaIds, saveSeenCaptchaIds,
@@ -34,6 +35,14 @@ async function getApi() {
 async function persistSession(api) {
     if (api.session) await saveSession(api.session);
     else await clearSession();
+}
+
+// The server rejected the regain token: drop the session and remember why.
+async function handleNeedsLogin(api, e) {
+    if (!e.needsLogin) return;
+    api.session = null;
+    await clearSession();
+    await saveLastLogout({ time: Date.now(), reason: e.reason || e.message });
 }
 
 // ---- context menu ----
@@ -403,7 +412,7 @@ async function sendItems({ tabId, deviceId, options }) {
         return { ok: true, count: items.length };
     } catch (e) {
         console.error('[JDrop] send failed:', e);
-        if (e.needsLogin) { api.session = null; await clearSession(); }
+        await handleNeedsLogin(api, e);
         return { ok: false, error: e.message, needsLogin: !!e.needsLogin };
     }
 }
@@ -530,6 +539,7 @@ async function pollCaptchas() {
         devices = await api.listDevices();
     } catch (e) {
         console.error('[JDrop] pollCaptchas: listDevices failed:', e);
+        await handleNeedsLogin(api, e); // else a dead token is retried every minute
         return;
     }
     if (devices.length === 0) {
@@ -593,6 +603,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 sendResponse({
                     connected: api.isConnected(),
                     email: api.session ? api.session.email : null,
+                    lastLogout: api.isConnected() ? null : await loadLastLogout(),
                 });
                 break;
             }
@@ -601,6 +612,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 try {
                     await api.connect(msg.email, msg.password);
                     await persistSession(api);
+                    await clearLastLogout();
                     const devices = await api.listDevices();
                     console.log('[JDrop] login OK,', devices.length, 'device(s)');
                     sendResponse({ ok: true, devices });
@@ -622,7 +634,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 try {
                     sendResponse({ ok: true, devices: await api.listDevices() });
                 } catch (e) {
-                    if (e.needsLogin) { api.session = null; await clearSession(); }
+                    await handleNeedsLogin(api, e);
                     sendResponse({ ok: false, error: e.message, needsLogin: !!e.needsLogin });
                 }
                 break;
